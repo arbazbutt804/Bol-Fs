@@ -45,28 +45,37 @@ def analyze_listing():
 
 
 def update_excel_with_rating(listing_df, access_token):
-    filtered_data = []
-    processed_eans = set()
+    # Progress lives in session_state so a Streamlit rerun (file save, click,
+    # reconnect) resumes from the last processed row instead of restarting at 0.
+    if "rating_progress" not in st.session_state:
+        st.session_state.rating_progress = {"next_pos": 0, "filtered": [], "processed": set()}
+    prog = st.session_state.rating_progress
+    filtered_data = prog["filtered"]
+    processed_eans = prog["processed"]
 
     headers = {
         'Authorization': f'Bearer {access_token}',
-        'Accept': 'application/vnd.retailer.v9+json'
+        'Accept': 'application/vnd.retailer.v10+json'
     }
 
     logging.info("Starting to update listing file with the ratings.")
 
     total_rows = len(listing_df)
-    progress_bar = st.progress(0)
+    start_pos = prog["next_pos"]
+    if start_pos:
+        logging.info(f"Resuming rating lookup from row {start_pos + 1} of {total_rows}.")
+    progress_bar = st.progress(min(start_pos / total_rows, 1.0) if total_rows else 0)
     status_text = st.empty()
 
-    for index, row in listing_df.iterrows():
+    for pos in range(start_pos, total_rows):
+        row = listing_df.iloc[pos]
         ean = int(row['EAN'])
 
         # FIX 1: Skip duplicates instead of breaking
         if ean in processed_eans:
             logging.warning(f"EAN {ean} already processed. Skipping (not stopping).")
+            prog["next_pos"] = pos + 1
             continue  # <-- was: break (silent data loss)
-        processed_eans.add(ean)
 
         ratings_response, refreshed_token = get_product_ratings(ean, headers)
 
@@ -84,13 +93,17 @@ def update_excel_with_rating(listing_df, access_token):
             min_rating = min(valid_ratings)
             filtered_data.append([ean, row['sku'], row['id'], min_rating])
 
+        # Mark this row as done only after its result is stored
+        processed_eans.add(ean)
+        prog["next_pos"] = pos + 1
+
         logging.info(f"Processed EAN: {ean} | SKU: {row['sku']}")
         # get_product_ratings on 429 errors, not on every single row.
 
         # Update progress bar
-        progress = (index + 1) / total_rows
+        progress = (pos + 1) / total_rows
         progress_bar.progress(min(progress, 1.0))
-        status_text.text(f"Processing {index + 1} / {total_rows} — EAN: {ean}")
+        status_text.text(f"Processing {pos + 1} / {total_rows} — EAN: {ean}")
 
     progress_bar.empty()
     status_text.empty()
@@ -472,7 +485,7 @@ def create_asana_tasks_from_excel(send_to_asana=True):
             "data": {
                 "projects": ['1205436216136693'],
                 "name": "NEW F1's Needed",
-                "assignee": "1215501445160667",
+                "assignee": "1219637329867437",
                 "html_notes": "<body><b>Please can the following new F1's be created and added to the F1 Log <a href=\"https://docs.google.com/spreadsheets/d/1JesoDfHewylxsso0luFrY6KDclv3kvNjugnvMjRH2ak/edit#gid=0\" target=\"_blank\">here</a></b></body>",
                 "followers": ["1208388789142367"],
             }
@@ -530,7 +543,10 @@ def main():
     if uploaded_barcodes is not None and st.session_state.output_file is None:
         # When a file is uploaded, run the analysis
         with st.spinner("Processing your files. This may take a few moments..."):
-            listing_df = analyze_listing()
+            # Keep the same listing feed across reruns so row positions stay aligned
+            if st.session_state.get("listing_df") is None:
+                st.session_state.listing_df = analyze_listing()
+            listing_df = st.session_state.listing_df
             if listing_df is not None:
                 access_token = get_access_token()
                 if access_token:
